@@ -12,6 +12,8 @@
 
 import { z } from "zod";
 
+import { boolish } from "./validation.js";
+
 export const infusionStageSchema = z.object({
   duration: z.coerce
     .number()
@@ -63,7 +65,7 @@ export const soloProfileFields = {
     .describe(
       'How pressure moves between infusion stages. Only "smooth" has been observed across all 17 of Fellow\'s profiles — other values may exist but are unverified.',
     ),
-  preInfusionEnabled: z.coerce.boolean(),
+  preInfusionEnabled: boolish,
   preInfusionDuration: z.coerce
     .number()
     .min(0)
@@ -86,7 +88,7 @@ export const soloProfileFields = {
     .describe(
       "Ordered pressure stages, 1–10. This is the shape of the shot: e.g. [{duration:15,pressure:9},{duration:10,pressure:7},{duration:5,pressure:5}] is a declining-pressure extraction.",
     ),
-  rampDownEnabled: z.coerce.boolean(),
+  rampDownEnabled: boolish,
   rampDownDuration: z.coerce
     .number()
     .min(0)
