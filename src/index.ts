@@ -22,8 +22,8 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import { z } from "zod";
 
 import { clientFromHeaders, NoCredentialsError, ExpiredTokenError } from "./auth.js";
-import { profileInputSchema, checkPulseConsistency } from "./validation.js";
-import { FellowApiError, categorize, CUSTOM_PROFILE_CAP } from "./fellow-api.js";
+import { profileInputSchema, checkPulseConsistency, boolish } from "./validation.js";
+import { FellowApiError, FellowClient, categorize, CUSTOM_PROFILE_CAP } from "./fellow-api.js";
 import { SoloClient, categorizeSolo, SoloProfile, diffSoloEcho } from "./solo-api.js";
 import {
   soloCreateSchema,
@@ -45,15 +45,14 @@ import { handleAuthorizeGet, handleAuthorizePost } from "./oauth/authorize.js";
 import { handleToken } from "./oauth/token.js";
 import { Env } from "./oauth/kv.js";
 
-const VERSION = "0.5.3";
+const VERSION = "0.6.2";
 
 /**
- * A SoloClient (Espresso Series 1) built from the same per-request auth as the
- * Aiden tools. Reuses FellowClient purely for its JWT and device discovery —
- * the Series 1 routes themselves live under a different product prefix.
+ * A SoloClient (Espresso Series 1) built on the request's authenticated
+ * FellowClient. Reuses it purely for its JWT and device discovery — the
+ * Series 1 routes themselves live under a different product prefix.
  */
-async function soloFromHeaders(headers: Headers, env: Env): Promise<SoloClient> {
-  const fellow = await clientFromHeaders(headers, env);
+function soloFromClient(fellow: FellowClient): SoloClient {
   const jwt = fellow.getToken();
   if (!jwt) {
     throw new FellowApiError("Authenticated but no Fellow token available");
@@ -74,11 +73,25 @@ function fmtSolo(p: SoloProfile): string {
   return bits.length ? `${head}  —  ${bits.join(", ")}` : head;
 }
 
-function makeServer(headers: Headers, env: Env): McpServer {
+/**
+ * @param seed  Client already built by the /mcp pre-flight auth check. Reusing
+ *              it means one Fellow /auth/login (or one KV read) per request
+ *              instead of two, and lets the device-id cache inside the client
+ *              survive across the calls a single tool makes.
+ */
+function makeServer(headers: Headers, env: Env, seed: FellowClient | null = null): McpServer {
   const server = new McpServer({
     name: "fellow-mcp",
     version: VERSION,
   });
+
+  // One authenticated client per request, created on first use. Tools must
+  // call this rather than clientFromHeaders directly.
+  let clientPromise: Promise<FellowClient> | null = seed ? Promise.resolve(seed) : null;
+  const getClient = (): Promise<FellowClient> =>
+    (clientPromise ??= clientFromHeaders(headers, env));
+  // Espresso tools share that same client, so they authenticate once too.
+  const getSolo = async (): Promise<SoloClient> => soloFromClient(await getClient());
 
   // ============================================================
   // list_profiles
@@ -88,7 +101,7 @@ function makeServer(headers: Headers, env: Env): McpServer {
     "List all brew profiles currently on your Fellow Aiden, grouped by category (custom, stock, shared). The 14-profile cap applies only to user-created custom profiles.",
     {},
     async () => {
-      const client = await clientFromHeaders(headers, env);
+      const client = await getClient();
       const device = await client.getDevice();
       const profiles = await client.listProfiles();
 
@@ -149,8 +162,44 @@ function makeServer(headers: Headers, env: Env): McpServer {
         };
       }
 
-      const client = await clientFromHeaders(headers, env);
-      const created = await client.createProfile(parsed);
+      const client = await getClient();
+      let created;
+      try {
+        created = await client.createProfile(parsed);
+      } catch (err) {
+        // The 14-slot cap is the single most common create failure. A bare
+        // "you're full" costs the caller a whole design cycle to recover
+        // from, so name the profiles worth deleting instead — least recently
+        // used first, which is the choice the user would make anyway.
+        if (err instanceof FellowApiError && /maximum number of profiles|14-profile cap/i.test(err.message)) {
+          const candidates = (await client.listProfiles())
+            .filter((p) => categorize(p) === "custom")
+            .map((p) => p as typeof p & { lastUsedTime?: number | null })
+            .sort((a, b) => (a.lastUsedTime ?? 0) - (b.lastUsedTime ?? 0))
+            .slice(0, 5)
+            .map((p) => {
+              const used = p.lastUsedTime
+                ? `last brewed ${new Date(p.lastUsedTime * 1000).toISOString().slice(0, 10)}`
+                : "never brewed";
+              return `  ${p.id}  ${p.title}  (${used})`;
+            });
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text:
+                  `Aiden is at its ${CUSTOM_PROFILE_CAP}-profile cap, so "${parsed.title}" was not created.\n` +
+                  `Free a slot with delete_profile, then retry this exact create_profile call.\n\n` +
+                  `Least-recently-used custom profiles (safest to delete first):\n` +
+                  candidates.join("\n") +
+                  `\n\nAsk the user which to delete — do not delete one on your own.`,
+              },
+            ],
+          };
+        }
+        throw err;
+      }
 
       // Verify Fellow saved what we sent. The API is undocumented — if a
       // field gets renamed/dropped server-side, the create still returns an
@@ -189,18 +238,18 @@ function makeServer(headers: Headers, env: Env): McpServer {
         .min(1)
         .describe("Profile id (e.g. 'p1') or exact case-sensitive title (e.g. 'Mpemba v3')"),
       title: z.string().min(1).max(50).optional().describe("New title (optional)"),
-      ratio: z.coerce.number().min(14).max(20).optional(),
-      bloomEnabled: z.coerce.boolean().optional(),
+      ratio: z.coerce.number().min(8).max(20).optional(),
+      bloomEnabled: boolish.optional(),
       bloomRatio: z.coerce.number().min(1).max(3).optional(),
       bloomDuration: z.coerce.number().int().min(1).max(120).optional(),
       bloomTemperature: z.coerce.number().min(50).max(99).optional(),
-      ssPulsesEnabled: z.coerce.boolean().optional(),
+      ssPulsesEnabled: boolish.optional(),
       ssPulsesNumber: z.coerce.number().int().min(1).max(10).optional(),
       ssPulsesInterval: z.coerce.number().int().min(5).max(60).optional(),
       ssPulseTemperatures: z
         .preprocess((v) => (typeof v === "string" ? JSON.parse(v) : v), z.array(z.coerce.number().min(50).max(99)))
         .optional(),
-      batchPulsesEnabled: z.coerce.boolean().optional(),
+      batchPulsesEnabled: boolish.optional(),
       batchPulsesNumber: z.coerce.number().int().min(1).max(10).optional(),
       batchPulsesInterval: z.coerce.number().int().min(5).max(60).optional(),
       batchPulseTemperatures: z
@@ -209,7 +258,7 @@ function makeServer(headers: Headers, env: Env): McpServer {
     },
     async (input) => {
       const { idOrTitle, ...changes } = input;
-      const client = await clientFromHeaders(headers, env);
+      const client = await getClient();
       const existing = await client.findProfile(idOrTitle);
       if (!existing) {
         return {
@@ -285,7 +334,7 @@ function makeServer(headers: Headers, env: Env): McpServer {
         .describe("Either the profile id (e.g. 'p10') or the exact case-sensitive title"),
     },
     async ({ idOrTitle }) => {
-      const client = await clientFromHeaders(headers, env);
+      const client = await getClient();
       const profile = await client.findProfile(idOrTitle);
       if (!profile) {
         return {
@@ -318,7 +367,7 @@ function makeServer(headers: Headers, env: Env): McpServer {
         .describe("Profile id (e.g. 'p10') or exact case-sensitive title"),
     },
     async ({ idOrTitle }) => {
-      const client = await clientFromHeaders(headers, env);
+      const client = await getClient();
       const profile = await client.findProfile(idOrTitle);
       if (!profile) {
         return {
@@ -445,17 +494,17 @@ function makeServer(headers: Headers, env: Env): McpServer {
   );
 
   // ============================================================
-  // flash_brew — Japanese iced coffee calculator (dose-trick math)
+  // flash_brew — Japanese iced coffee calculator
   // ============================================================
   server.tool(
     "flash_brew",
-    "Plan a flash brew (Japanese iced coffee) on the Aiden: a hot, concentrated brew directly onto ice in the carafe. The Aiden's 1:14-1:20 ratio range can't express the 1:9-1:12 hot concentrate flash brew needs, so this computes the standard workaround: what brew volume to dial in, what dose the machine will DISPLAY, and what to ACTUALLY add. Returns the ice/water split, real vs displayed dose, grind adjustment, and technique steps. Pure math, no Aiden auth. Use brewing_guidelines first for the coffee's profile temps.",
+    "Plan a flash brew (Japanese iced coffee) on the Aiden: a hot, concentrated brew directly onto ice in the carafe. The default plan is honest: it sets the profile ratio to the true 1:9-1:12 hot-concentrate ratio (Fellow's API accepts ratios below the app's 1:14 minimum), so the machine's displayed dose and bloom sizing are simply correct. Returns the ice/water split, profile ratio to set, dose, grind adjustment, and technique steps. Pass machine_profile_ratio ONLY to brew with an existing 1:14+ profile unchanged — that returns the classic dose-misreport workaround instead. Pure math, no Aiden auth. Use brewing_guidelines first for the coffee's profile temps.",
     {
       dose_g: z.coerce.number().min(10).max(120).optional().describe("Coffee the user wants to use, in grams. Provide this OR target_volume_ml."),
       target_volume_ml: z.coerce.number().min(150).max(2000).optional().describe("Final drink size in ml (ice melt included). Used to derive the dose if dose_g not given."),
       total_ratio: z.coerce.number().min(10).max(20).optional().describe("True ratio including ice melt. Default 15 (Counter Culture uses 17, Lance Hedrick 12 — lower = stronger)."),
       ice_fraction: z.coerce.number().min(0.1).max(0.5).optional().describe("Share of total liquid that is ice in the carafe. Default 0.3; published recipes use 0.25-0.33."),
-      machine_profile_ratio: z.coerce.number().min(14).max(20).optional().describe("The ratio of the profile they'll brew with (default 16) — used to predict the dose the machine will display."),
+      machine_profile_ratio: z.coerce.number().min(8).max(20).optional().describe("Only set this to brew with an existing profile whose ratio stays as-is — the plan becomes the dose-misreport workaround for that ratio. Omit it (default) for the honest plan, where the profile ratio is set to the true hot-concentrate ratio."),
       grinder: z.string().optional().describe("User's grinder, to convert the flash-brew grind setting to their dial."),
     },
     async (input) => {
@@ -473,10 +522,16 @@ function makeServer(headers: Headers, env: Env): McpServer {
   // ============================================================
   server.tool(
     "list_schedules",
-    "List all scheduled brews on your Aiden, including the raw JSON. Each schedule has a recurrence pattern (which days of the week), a time of day, a profile to brew, and a water amount. Schedules can be enabled/disabled individually. Raw JSON helps diagnose any non-standard fields the device or iOS app may set (e.g. one-shot markers).",
-    {},
-    async () => {
-      const client = await clientFromHeaders(headers, env);
+    "List all scheduled brews on your Aiden. Each schedule has a recurrence pattern (which days of the week), a time of day, a profile to brew, and a water amount. Schedules can be enabled/disabled individually.",
+    {
+      include_raw: boolish
+        .default(false)
+        .describe(
+          "Include the raw schedule JSON from Fellow. Off by default because it is very large (it embeds a full copy of each schedule's profile). Turn on only when diagnosing non-standard fields.",
+        ),
+    },
+    async ({ include_raw }) => {
+      const client = await getClient();
       const schedules = (await client.listSchedules()) as unknown as Array<Record<string, unknown>>;
       if (!schedules.length) {
         return { content: [{ type: "text", text: "No scheduled brews on this Aiden." }] };
@@ -492,20 +547,39 @@ function makeServer(headers: Headers, env: Env): McpServer {
         const mm = Math.floor((sec % 3600) / 60);
         const time = `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
         const status = s.enabled ? "enabled" : "disabled";
-        return `  ${s.id ?? "(no id)"}  ${days || "no days"}  ${time}  ${s.amountOfWater}mL  profile:${s.profileId}  [${status}]`;
+        // A schedule with no days set can never fire — call that out rather
+        // than printing a blank column the model has to interpret.
+        const when = days || "NEVER FIRES (no days set)";
+        return `  ${s.id ?? "(no id)"}  ${when}  ${time}  ${s.amountOfWater}mL  profile:${s.profileId}  [${status}]`;
       };
-      return {
-        content: [
-          {
-            type: "text",
-            text:
-              `Schedules (${schedules.length}, device local time):\n` +
-              schedules.map(fmt).join("\n") +
-              "\n\nRaw JSON (useful for spotting non-standard fields like one-shot markers):\n" +
-              JSON.stringify(schedules, null, 2),
-          },
-        ],
-      };
+
+      const lines = [
+        `Schedules (${schedules.length}, device local time):`,
+        ...schedules.map(fmt),
+      ];
+
+      const inert = schedules.filter((s) => !(s.days as boolean[] | undefined)?.some(Boolean));
+      if (inert.length) {
+        lines.push(
+          "",
+          `Note: ${inert.length} schedule(s) have no days set and can never fire. ` +
+            `They occupy the list but do nothing — delete_schedule will clear them.`,
+        );
+      }
+
+      if (include_raw) {
+        // Fellow embeds a full copy of the profile in every schedule, which
+        // dwarfs the useful fields and repeats for schedules sharing a
+        // profile. Drop it — profile details belong to list_profiles.
+        const trimmed = schedules.map(({ profile, ...rest }) => rest);
+        lines.push(
+          "",
+          "Raw JSON (nested `profile` copies stripped — see list_profiles for those):",
+          JSON.stringify(trimmed, null, 2),
+        );
+      }
+
+      return { content: [{ type: "text", text: lines.join("\n") }] };
     },
   );
 
@@ -525,8 +599,12 @@ function makeServer(headers: Headers, env: Env): McpServer {
         .regex(/^([01]?\d|2[0-3]):[0-5]\d$/, "time must be 24-hour HH:MM, e.g. '07:30' or '14:00'")
         .describe("Local time of day in 24-hour HH:MM format, e.g. '07:00' for 7am, '14:00' for 2pm"),
       days: z
-        .array(z.coerce.boolean())
+        .array(boolish)
         .length(7, "days must have exactly 7 entries [Sun, Mon, Tue, Wed, Thu, Fri, Sat]")
+        .refine((d) => d.some(Boolean), {
+          message:
+            "At least one day must be true — a schedule with no days enabled can never fire.",
+        })
         .describe(
           "7 booleans for [Sun, Mon, Tue, Wed, Thu, Fri, Sat]. e.g. [false,true,true,true,true,true,false] = weekdays only.",
         ),
@@ -536,12 +614,12 @@ function makeServer(headers: Headers, env: Env): McpServer {
         .min(150, "minimum 150 mL")
         .max(1500, "maximum 1500 mL")
         .describe("Brew volume in milliliters, 150–1500. A standard cup is ~240mL, full carafe is ~1000mL."),
-      enabled: z.coerce.boolean().default(true).describe("Whether the schedule starts active. Default: true."),
+      enabled: boolish.default(true).describe("Whether the schedule starts active. Default: true."),
     },
     async ({ profileId, time, days, amountOfWater, enabled }) => {
       const [hh, mm] = time.split(":").map(Number);
       const secondFromStartOfTheDay = hh * 3600 + mm * 60;
-      const client = await clientFromHeaders(headers, env);
+      const client = await getClient();
       const created = await client.createSchedule({
         profileId,
         secondFromStartOfTheDay,
@@ -583,7 +661,7 @@ function makeServer(headers: Headers, env: Env): McpServer {
       scheduleId: z.string().min(1).describe("Schedule id from list_schedules"),
     },
     async ({ scheduleId }) => {
-      const client = await clientFromHeaders(headers, env);
+      const client = await getClient();
       await client.deleteSchedule(scheduleId);
       return { content: [{ type: "text", text: `Deleted schedule ${scheduleId}.` }] };
     },
@@ -597,10 +675,10 @@ function makeServer(headers: Headers, env: Env): McpServer {
     "Enable or disable an existing scheduled brew without deleting it. Useful for pausing a recurring schedule (e.g. weekday morning brew) during vacation.",
     {
       scheduleId: z.string().min(1).describe("Schedule id from list_schedules"),
-      enabled: z.coerce.boolean().describe("true to activate the schedule, false to pause it"),
+      enabled: boolish.describe("true to activate the schedule, false to pause it"),
     },
     async ({ scheduleId, enabled }) => {
-      const client = await clientFromHeaders(headers, env);
+      const client = await getClient();
       await client.toggleSchedule(scheduleId, enabled);
       return {
         content: [
@@ -618,7 +696,7 @@ function makeServer(headers: Headers, env: Env): McpServer {
     "Get info about your connected Aiden brewer (name, profile count, slot usage). Lightweight call useful for verifying credentials work before doing heavier operations.",
     {},
     async () => {
-      const client = await clientFromHeaders(headers, env);
+      const client = await getClient();
       const device = await client.getDevice();
       const profiles = await client.listProfiles();
       const customCount = profiles.filter((p) => categorize(p) === "custom").length;
@@ -649,7 +727,7 @@ function makeServer(headers: Headers, env: Env): McpServer {
     "Get info about your connected Fellow Espresso Series 1 (name, firmware, connection state, active profile). Lightweight call — use it to verify the Series 1 is reachable before heavier operations. This is the espresso machine, NOT the Aiden drip brewer; use get_device_info for the Aiden.",
     {},
     async () => {
-      const client = await soloFromHeaders(headers, env);
+      const client = await getSolo();
       const d = await client.getDevice();
       return {
         content: [
@@ -675,7 +753,7 @@ function makeServer(headers: Headers, env: Env): McpServer {
     "List all espresso profiles on your Fellow Espresso Series 1, grouped by folder (custom = user-created, fellow = built-in, drops = Fellow Drops). Returns raw JSON alongside the summary, because Fellow's espresso profile schema is undocumented and unstable — the raw form is what you reason over when a field is missing from the summary.",
     {},
     async () => {
-      const client = await soloFromHeaders(headers, env);
+      const client = await getSolo();
       const device = await client.getDevice();
       const profiles = await client.listProfiles();
       if (!profiles.length) {
@@ -717,7 +795,7 @@ function makeServer(headers: Headers, env: Env): McpServer {
         .describe("Espresso profile id, or exact case-sensitive title"),
     },
     async ({ idOrTitle }) => {
-      const client = await soloFromHeaders(headers, env);
+      const client = await getSolo();
       const profile = await client.findProfile(idOrTitle);
       if (!profile) {
         return {
@@ -748,7 +826,7 @@ function makeServer(headers: Headers, env: Env): McpServer {
     "Ask the Fellow Espresso Series 1 to stop the shot currently running. EXPERIMENTAL: Fellow's cloud accepts this call (HTTP 200) but on firmware 2.3.20 the sibling start/rinse commands were ignored by the machine, and stop has never been tested. Only call while a shot is actually in progress and someone is watching the machine — the front panel is the only proof it worked. Harmless when idle. Returns the raw API response and the time the call was made so the result can be matched against the shot clock.",
     {},
     async () => {
-      const client = await soloFromHeaders(headers, env);
+      const client = await getSolo();
       const sentAt = new Date();
       const body = await client.stopShot();
       const returnedAt = new Date();
@@ -784,7 +862,7 @@ function makeServer(headers: Headers, env: Env): McpServer {
         };
       }
 
-      const client = await soloFromHeaders(headers, env);
+      const client = await getSolo();
       const created = await client.createProfile(parsed as SoloProfile);
 
       const drift = diffSoloEcho(
@@ -831,7 +909,7 @@ function makeServer(headers: Headers, env: Env): McpServer {
       for (const [k, v] of Object.entries(rest)) {
         if (v !== undefined) changes[k] = v;
       }
-      const client = await soloFromHeaders(headers, env);
+      const client = await getSolo();
       const existing = await client.findProfile(idOrTitle);
       if (!existing) {
         return {
@@ -902,7 +980,7 @@ function makeServer(headers: Headers, env: Env): McpServer {
         .describe("Espresso profile id, or exact case-sensitive title"),
     },
     async ({ idOrTitle }) => {
-      const client = await soloFromHeaders(headers, env);
+      const client = await getSolo();
       const profile = await client.findProfile(idOrTitle);
       if (!profile) {
         return {
@@ -962,7 +1040,7 @@ function makeServer(headers: Headers, env: Env): McpServer {
         .describe("Espresso profile id, or exact case-sensitive title"),
     },
     async ({ idOrTitle }) => {
-      const client = await soloFromHeaders(headers, env);
+      const client = await getSolo();
       const profile = await client.findProfile(idOrTitle);
       if (!profile) {
         return {
@@ -1065,16 +1143,32 @@ export default {
 
       // ---- MCP resource endpoint ----
       if (pathname === "/mcp" || pathname === "/sse") {
-        // This transport is stateless (no session id, JSON responses), so it
-        // never sends server-initiated messages. The SDK still answers a GET by
-        // opening a standalone SSE stream that nothing ever writes to; under
-        // wrangler/workerd that is detected as a hung request and logged as
-        // "Uncaught Error: The Workers runtime canceled this request" on every
-        // GET. That loop wrote a 3.3 GB container log and filled the host disk
-        // (2026-10-04). The Streamable HTTP spec allows 405 for GET when the
-        // server offers no SSE stream; clients treat it as "no push channel".
-        if (request.method === "GET") {
-          return new Response(null, { status: 405, headers: { Allow: "POST" } });
+        // This transport is stateless (sessionIdGenerator: undefined) and answers
+        // in plain JSON (enableJsonResponse: true), so it has no standalone SSE
+        // stream to hand out. Handing it a GET makes handleRequest hang forever
+        // instead of replying: the Workers runtime eventually kills the request,
+        // the client reads that as a dropped stream and immediately reconnects,
+        // and the retry loop runs ~2 req/s indefinitely. One stuck Node client
+        // did that from 2026-08-16 19:00 onward and burned ~165k requests in a
+        // day, blowing the 100k/day account limit.
+        //
+        // The MCP spec says a server that does not offer a stream here MUST
+        // answer 405, which is what stops a conforming client from retrying.
+        if (request.method !== "POST") {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              error: {
+                code: -32000,
+                message: "Method Not Allowed: this endpoint accepts POST only (no SSE stream)",
+              },
+              id: null,
+            }),
+            {
+              status: 405,
+              headers: { "Content-Type": "application/json", Allow: "POST" },
+            },
+          );
         }
 
         // Tools split by whether they need Fellow credentials.
@@ -1115,9 +1209,11 @@ export default {
           }
         }
 
+        // Reused by makeServer so the request authenticates once, not twice.
+        let seededClient: FellowClient | null = null;
         if (needsAuth) {
           try {
-            await clientFromHeaders(request.headers, env);
+            seededClient = await clientFromHeaders(request.headers, env);
           } catch (err) {
             // Both "no credentials" and "expired/invalid token" return HTTP 401
             // with WWW-Authenticate. This is what makes Claude attempt its
@@ -1148,7 +1244,7 @@ export default {
           sessionIdGenerator: undefined,
           enableJsonResponse: true,
         });
-        const server = makeServer(request.headers, env);
+        const server = makeServer(request.headers, env, seededClient);
         await server.connect(transport);
         return await transport.handleRequest(request);
       }
